@@ -77,36 +77,52 @@ jobs:
         run: |
           $ssh = Join-Path $env:SystemRoot "System32\OpenSSH\ssh.exe"
           if (-not (Test-Path $ssh)) { $ssh = "ssh.exe" }
-          Remove-Item "pinggy.log", "pinggy.err" -ErrorAction SilentlyContinue
-          $a = @(
-            "-p", "443",
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=NUL",
-            "-o", "BatchMode=yes",
-            "-o", "ServerAliveInterval=30",
-            "-o", "ServerAliveCountMax=3",
-            "-T",
-            "-R0:localhost:3389",
-            "tcp@free.pinggy.io"
-          )
-          Start-Process -FilePath $ssh -ArgumentList $a -RedirectStandardOutput "pinggy.log" -RedirectStandardError "pinggy.err" -WindowStyle Hidden
-          $host_ = $null
-          $port_ = $null
-          for ($i = 1; $i -le 40; $i++) {
-            Start-Sleep -Seconds 2
-            $t = @()
-            foreach ($f in "pinggy.log", "pinggy.err") {
-              if (Test-Path $f) { $t += Get-Content $f -Raw -ErrorAction SilentlyContinue }
+
+          $script:host_ = $null
+          $script:port_ = $null
+
+          function Start-Pinggy {
+            param([string]$Server)
+            Remove-Item "pinggy.log", "pinggy.err" -ErrorAction SilentlyContinue
+            $a = @(
+              "-p", "443",
+              "-o", "StrictHostKeyChecking=no",
+              "-o", "UserKnownHostsFile=NUL",
+              "-o", "BatchMode=yes",
+              "-o", "PreferredAuthentications=none",
+              "-o", "ServerAliveInterval=30",
+              "-o", "ServerAliveCountMax=3",
+              "-T",
+              "-R0:localhost:3389",
+              "tcp@$Server"
+            )
+            $p = Start-Process -FilePath $ssh -ArgumentList $a -RedirectStandardOutput "pinggy.log" -RedirectStandardError "pinggy.err" -WindowStyle Hidden -PassThru
+            for ($i = 1; $i -le 20; $i++) {
+              Start-Sleep -Seconds 2
+              $t = @()
+              foreach ($f in "pinggy.log", "pinggy.err") {
+                if (Test-Path $f) { $t += Get-Content $f -Raw -ErrorAction SilentlyContinue }
+              }
+              $m = [regex]::Match(($t -join "`n"), '([a-z0-9-]+(?:\.[a-z0-9-]+)*\.pinggy(?:-free)?\.link):(\d+)')
+              if ($m.Success) {
+                $script:host_ = $m.Groups[1].Value
+                $script:port_ = $m.Groups[2].Value
+                return $true
+              }
+              if ($p.HasExited) { break }
             }
-            $m = [regex]::Match(($t -join "`n"), '([a-z0-9-]+(?:\.[a-z0-9-]+)*\.pinggy(?:-free)?\.link):(\d+)')
-            if ($m.Success) { $host_ = $m.Groups[1].Value; $port_ = $m.Groups[2].Value; break }
+            Get-Content "pinggy.log", "pinggy.err" -ErrorAction SilentlyContinue | Select-Object -Last 10 | Write-Host
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            return $false
           }
-          if (-not $host_ -or -not $port_) {
-            Get-Content "pinggy.log", "pinggy.err" -ErrorAction SilentlyContinue | Select-Object -Last 40
-            throw "pinggy did not report a public address."
+
+          foreach ($server in "free.pinggy.io", "a.pinggy.io") {
+            Write-Host "Trying tcp@$server ..."
+            if (Start-Pinggy -Server $server) { break }
           }
-          "RDP_HOST=$host_" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "RDP_PORT=$port_" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (-not $script:host_) { throw "pinggy did not report a public address." }
+          "RDP_HOST=$($script:host_)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_PORT=$($script:port_)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Start tailscale tunnel
         if: env.TUNNEL == 'tailscale'
