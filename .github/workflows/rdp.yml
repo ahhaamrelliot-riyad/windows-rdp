@@ -4,20 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       tunnel:
-        description: "Tunnel provider (bore needs no account or card)"
+        description: "Tunnel provider (pinggy needs no account or card)"
         type: choice
         options:
-          - bore
+          - pinggy
           - tailscale
-        default: bore
+        default: pinggy
       minutes:
-        description: "Keep the session alive, in minutes (max 350)"
+        description: "Keep the session alive, in minutes (pinggy free allows 60)"
         type: string
-        default: "350"
-      port:
-        description: "Preferred public port on bore.pub (0 = random)"
-        type: string
-        default: "33890"
+        default: "55"
 
 permissions:
   contents: read
@@ -48,8 +44,11 @@ jobs:
             throw "tunnel=tailscale needs the repository secret TS_AUTHKEY (an auth key from the Tailscale admin console)."
           }
           $m = 0
-          if (-not [int]::TryParse($env:KEEP_MINUTES, [ref]$m) -or $m -lt 1) { $m = 350 }
-          if ($m -gt 350) { $m = 350 }
+          if (-not [int]::TryParse($env:KEEP_MINUTES, [ref]$m) -or $m -lt 1) { $m = 55 }
+          if ($env:TUNNEL -eq "pinggy" -and $m -gt 60) {
+            Write-Host "pinggy free tunnels end after 60 minutes; shortening the session to 60."
+            $m = 60
+          }
           "KEEP_MINUTES=$m" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Enable Remote Desktop
@@ -72,61 +71,42 @@ jobs:
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "runneradmin" -ErrorAction SilentlyContinue
           Write-Host "Password set for runneradmin."
 
-      - name: Start bore tunnel
-        if: env.TUNNEL == 'bore'
+      - name: Start pinggy tunnel
+        if: env.TUNNEL == 'pinggy'
         shell: pwsh
-        env:
-          BORE_PORT: ${{ inputs.port }}
         run: |
-          Invoke-WebRequest -Uri "https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-pc-windows-msvc.zip" -OutFile bore.zip
-          Expand-Archive bore.zip -DestinationPath . -Force
-          $env:RUST_LOG = "info"
-
-          $script:proc = $null
-          $script:port = $null
-
-          function Start-BoreTunnel {
-            param([string[]]$Extra)
-            Remove-Item "bore.out", "bore.err" -ErrorAction SilentlyContinue
-            $a = @("local", "3389", "--to", "bore.pub") + $Extra
-            $script:proc = Start-Process -FilePath ".\bore.exe" -ArgumentList $a `
-              -RedirectStandardOutput "bore.out" -RedirectStandardError "bore.err" -WindowStyle Hidden -PassThru
-          }
-
-          function Wait-BorePort {
-            param([int]$Seconds)
-            for ($i = 1; $i -le $Seconds; $i++) {
-              Start-Sleep -Seconds 1
-              $t = @()
-              foreach ($f in "bore.out", "bore.err") {
-                if (Test-Path $f) { $t += Get-Content $f -Raw -ErrorAction SilentlyContinue }
-              }
-              $m = [regex]::Match(($t -join "`n"), 'bore\.pub:(\d+)')
-              if ($m.Success) { return $m.Groups[1].Value }
+          $ssh = Join-Path $env:SystemRoot "System32\OpenSSH\ssh.exe"
+          if (-not (Test-Path $ssh)) { $ssh = "ssh.exe" }
+          Remove-Item "pinggy.log", "pinggy.err" -ErrorAction SilentlyContinue
+          $a = @(
+            "-p", "443",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=NUL",
+            "-o", "BatchMode=yes",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
+            "-T",
+            "-R0:localhost:3389",
+            "tcp@free.pinggy.io"
+          )
+          Start-Process -FilePath $ssh -ArgumentList $a -RedirectStandardOutput "pinggy.log" -RedirectStandardError "pinggy.err" -WindowStyle Hidden
+          $host_ = $null
+          $port_ = $null
+          for ($i = 1; $i -le 40; $i++) {
+            Start-Sleep -Seconds 2
+            $t = @()
+            foreach ($f in "pinggy.log", "pinggy.err") {
+              if (Test-Path $f) { $t += Get-Content $f -Raw -ErrorAction SilentlyContinue }
             }
-            return $null
+            $m = [regex]::Match(($t -join "`n"), '([a-z0-9-]+(?:\.[a-z0-9-]+)*\.pinggy(?:-free)?\.link):(\d+)')
+            if ($m.Success) { $host_ = $m.Groups[1].Value; $port_ = $m.Groups[2].Value; break }
           }
-
-          $want = 0
-          if ([int]::TryParse($env:BORE_PORT, [ref]$want) -and $want -gt 0) {
-            Write-Host "Asking bore.pub for port $want ..."
-            Start-BoreTunnel -Extra @("--port", "$want")
-            $script:port = Wait-BorePort -Seconds 20
-            if (-not $script:port -and $script:proc) {
-              Write-Host "Port $want was not free, falling back to a random port."
-              Stop-Process -Id $script:proc.Id -Force -ErrorAction SilentlyContinue
-            }
+          if (-not $host_ -or -not $port_) {
+            Get-Content "pinggy.log", "pinggy.err" -ErrorAction SilentlyContinue | Select-Object -Last 40
+            throw "pinggy did not report a public address."
           }
-          if (-not $script:port) {
-            Start-BoreTunnel -Extra @()
-            $script:port = Wait-BorePort -Seconds 40
-          }
-          if (-not $script:port) {
-            Get-Content bore.out, bore.err -ErrorAction SilentlyContinue | Select-Object -Last 40
-            throw "bore did not report a public port."
-          }
-          "RDP_HOST=bore.pub" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "RDP_PORT=$($script:port)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_HOST=$host_" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_PORT=$port_" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Start tailscale tunnel
         if: env.TUNNEL == 'tailscale'
