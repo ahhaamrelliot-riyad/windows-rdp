@@ -14,6 +14,10 @@ on:
         description: "Keep the session alive, in minutes (max 350)"
         type: string
         default: "350"
+      port:
+        description: "Preferred public port on bore.pub (0 = random)"
+        type: string
+        default: "33890"
 
 permissions:
   contents: read
@@ -70,28 +74,58 @@ jobs:
       - name: Start bore tunnel
         if: env.TUNNEL == 'bore'
         shell: pwsh
+        env:
+          BORE_PORT: ${{ inputs.port }}
         run: |
           Invoke-WebRequest -Uri "https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-pc-windows-msvc.zip" -OutFile bore.zip
           Expand-Archive bore.zip -DestinationPath . -Force
           $env:RUST_LOG = "info"
-          Start-Process -FilePath ".\bore.exe" -ArgumentList "local 3389 --to bore.pub" `
-            -RedirectStandardOutput "bore.out" -RedirectStandardError "bore.err" -WindowStyle Hidden
-          $port = $null
-          for ($i = 1; $i -le 30; $i++) {
-            Start-Sleep -Seconds 2
-            $text = @()
-            foreach ($f in "bore.out", "bore.err") {
-              if (Test-Path $f) { $text += Get-Content $f -Raw -ErrorAction SilentlyContinue }
-            }
-            $m = [regex]::Match(($text -join "`n"), 'bore\.pub:(\d+)')
-            if ($m.Success) { $port = $m.Groups[1].Value; break }
+
+          $script:proc = $null
+          $script:port = $null
+
+          function Start-BoreTunnel {
+            param([string[]]$Extra)
+            Remove-Item "bore.out", "bore.err" -ErrorAction SilentlyContinue
+            $a = @("local", "3389", "--to", "bore.pub") + $Extra
+            $script:proc = Start-Process -FilePath ".\bore.exe" -ArgumentList $a `
+              -RedirectStandardOutput "bore.out" -RedirectStandardError "bore.err" -WindowStyle Hidden -PassThru
           }
-          if (-not $port) {
+
+          function Wait-BorePort {
+            param([int]$Seconds)
+            for ($i = 1; $i -le $Seconds; $i++) {
+              Start-Sleep -Seconds 1
+              $t = @()
+              foreach ($f in "bore.out", "bore.err") {
+                if (Test-Path $f) { $t += Get-Content $f -Raw -ErrorAction SilentlyContinue }
+              }
+              $m = [regex]::Match(($t -join "`n"), 'bore\.pub:(\d+)')
+              if ($m.Success) { return $m.Groups[1].Value }
+            }
+            return $null
+          }
+
+          $want = 0
+          if ([int]::TryParse($env:BORE_PORT, [ref]$want) -and $want -gt 0) {
+            Write-Host "Asking bore.pub for port $want ..."
+            Start-BoreTunnel -Extra @("--port", "$want")
+            $script:port = Wait-BorePort -Seconds 20
+            if (-not $script:port -and $script:proc) {
+              Write-Host "Port $want was not free, falling back to a random port."
+              Stop-Process -Id $script:proc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+          if (-not $script:port) {
+            Start-BoreTunnel -Extra @()
+            $script:port = Wait-BorePort -Seconds 40
+          }
+          if (-not $script:port) {
             Get-Content bore.out, bore.err -ErrorAction SilentlyContinue | Select-Object -Last 40
             throw "bore did not report a public port."
           }
           "RDP_HOST=bore.pub" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "RDP_PORT=$port" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_PORT=$($script:port)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Start tailscale tunnel
         if: env.TUNNEL == 'tailscale'
