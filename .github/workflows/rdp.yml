@@ -7,64 +7,57 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 350
-
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v3
-
     - name: Download ngrok
+      shell: powershell
       run: |
         Invoke-WebRequest -Uri https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip -OutFile ngrok.zip
-        Expand-Archive ngrok.zip -DestinationPath .
-      shell: powershell
-
+        Expand-Archive ngrok.zip -DestinationPath . -Force
     - name: Authenticate ngrok
-      run: .\ngrok.exe authtoken "${{ secrets.NGROK_AUTH_TOKEN }}"
       shell: powershell
-
+      run: .\ngrok.exe authtoken "${{ secrets.NGROK_AUTH_TOKEN }}"
     - name: Enable Remote Desktop
+      shell: powershell
       run: |
         Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
         Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
         Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 1
-      shell: powershell
-
     - name: Set User Password
-      run: |
-        $password = "P@ssw0rd!"
-        $user = "runneradmin"
-        $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
-        Set-LocalUser -Name $user -Password $securePassword
       shell: powershell
-
-    - name: Start ngrok Tunnel
-      run: .\ngrok.exe tcp 3389 --log "ngrok.log"
-      shell: cmd
-
-    - name: Get Public URL
-      id: get-url
+      env:
+        RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
       run: |
-        for ($i=1; $i -le 15; $i++) {
-          Write-Host "Attempting to get ngrok URL (Attempt $i)..."
+        $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+        Set-LocalUser -Name "runneradmin" -Password $securePassword
+        Write-Host "Password set for runneradmin"
+    - name: Start ngrok Tunnel
+      shell: powershell
+      run: |
+        Start-Process -FilePath ".\ngrok.exe" -ArgumentList "tcp 3389 --log=ngrok.log" -WindowStyle Hidden
+        Start-Sleep -Seconds 5
+    - name: Get Public URL
+      shell: powershell
+      run: |
+        for ($i=1; $i -le 20; $i++) {
           try {
             $response = Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:4040/api/tunnels"
             $tunnel = $response.tunnels | Where-Object { $_.proto -eq "tcp" }
             if ($tunnel) {
-              Write-Host "✅ Public URL Found: $($tunnel.public_url)"
-              echo "url=$($tunnel.public_url)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+              Write-Host "RDP_PUBLIC_URL=$($tunnel.public_url)"
+              Write-Host "RDP_USERNAME=runneradmin"
               exit 0
             }
-          }
-          catch {
-            # Catch errors if API is not ready, and continue to next attempt
-          }
+          } catch {}
           Start-Sleep -Seconds 5
         }
-        Write-Error "❌ Failed to get ngrok URL after multiple attempts."
+        Get-Content ngrok.log -ErrorAction SilentlyContinue | Select-Object -Last 30
+        Write-Error "Failed to get ngrok URL"
         exit 1
-      shell: powershell
-- name: Display Connection Info
-  run: echo "✅ Connect using: ${{ steps.get-url.outputs.url }}"
     - name: Keep Workflow Alive
-      run: Start-Sleep -Seconds 20700
       shell: powershell
+      run: |
+        $end = (Get-Date).AddSeconds(20700)
+        while ((Get-Date) -lt $end) {
+          Write-Host "RDP alive $(Get-Date -Format o)"
+          Start-Sleep -Seconds 300
+        }
