@@ -1,63 +1,143 @@
-name: Windows RDP via ngrok
+name: Windows RDP
 
 on:
   workflow_dispatch:
+    inputs:
+      tunnel:
+        description: "Tunnel provider (bore needs no account or card)"
+        type: choice
+        options:
+          - bore
+          - tailscale
+        default: bore
+      minutes:
+        description: "Keep the session alive, in minutes (max 350)"
+        type: string
+        default: "350"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-rdp
+  cancel-in-progress: false
 
 jobs:
-  build:
+  rdp:
     runs-on: windows-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
+    env:
+      TUNNEL: ${{ inputs.tunnel }}
+      KEEP_MINUTES: ${{ inputs.minutes }}
     steps:
-    - name: Download ngrok
-      shell: powershell
-      run: |
-        Invoke-WebRequest -Uri https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip -OutFile ngrok.zip
-        Expand-Archive ngrok.zip -DestinationPath . -Force
-    - name: Authenticate ngrok
-      shell: powershell
-      run: .\ngrok.exe authtoken "${{ secrets.NGROK_AUTH_TOKEN }}"
-    - name: Enable Remote Desktop
-      shell: powershell
-      run: |
-        Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
-        Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-        Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 1
-    - name: Set User Password
-      shell: powershell
-      env:
-        RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-      run: |
-        $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
-        Set-LocalUser -Name "runneradmin" -Password $securePassword
-        Write-Host "Password set for runneradmin"
-    - name: Start ngrok Tunnel
-      shell: powershell
-      run: |
-        Start-Process -FilePath ".\ngrok.exe" -ArgumentList "tcp 3389 --log=ngrok.log" -WindowStyle Hidden
-        Start-Sleep -Seconds 5
-    - name: Get Public URL
-      shell: powershell
-      run: |
-        for ($i=1; $i -le 20; $i++) {
-          try {
-            $response = Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:4040/api/tunnels"
-            $tunnel = $response.tunnels | Where-Object { $_.proto -eq "tcp" }
-            if ($tunnel) {
-              Write-Host "RDP_PUBLIC_URL=$($tunnel.public_url)"
-              Write-Host "RDP_USERNAME=runneradmin"
-              exit 0
+      - name: Check secrets
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Missing repository secret RDP_PASSWORD (Settings > Secrets and variables > Actions)."
+          }
+          if ($env:TUNNEL -eq "tailscale" -and [string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            throw "tunnel=tailscale needs the repository secret TS_AUTHKEY (an auth key from the Tailscale admin console)."
+          }
+          $m = 0
+          if (-not [int]::TryParse($env:KEEP_MINUTES, [ref]$m) -or $m -lt 1) { $m = 350 }
+          if ($m -gt 350) { $m = 350 }
+          "KEEP_MINUTES=$m" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Enable Remote Desktop
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 1
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-Service -Name TermService -StartupType Automatic
+          Restart-Service -Name TermService -Force
+          Write-Host "Remote Desktop is enabled."
+
+      - name: Set runner password
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $secure = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          Set-LocalUser -Name "runneradmin" -Password $secure
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "runneradmin" -ErrorAction SilentlyContinue
+          Write-Host "Password set for runneradmin."
+
+      - name: Start bore tunnel
+        if: env.TUNNEL == 'bore'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-pc-windows-msvc.zip" -OutFile bore.zip
+          Expand-Archive bore.zip -DestinationPath . -Force
+          $env:RUST_LOG = "info"
+          Start-Process -FilePath ".\bore.exe" -ArgumentList "local 3389 --to bore.pub" `
+            -RedirectStandardOutput "bore.out" -RedirectStandardError "bore.err" -WindowStyle Hidden
+          $port = $null
+          for ($i = 1; $i -le 30; $i++) {
+            Start-Sleep -Seconds 2
+            $text = @()
+            foreach ($f in "bore.out", "bore.err") {
+              if (Test-Path $f) { $text += Get-Content $f -Raw -ErrorAction SilentlyContinue }
             }
-          } catch {}
-          Start-Sleep -Seconds 5
-        }
-        Get-Content ngrok.log -ErrorAction SilentlyContinue | Select-Object -Last 30
-        Write-Error "Failed to get ngrok URL"
-        exit 1
-    - name: Keep Workflow Alive
-      shell: powershell
-      run: |
-        $end = (Get-Date).AddSeconds(20700)
-        while ((Get-Date) -lt $end) {
-          Write-Host "RDP alive $(Get-Date -Format o)"
-          Start-Sleep -Seconds 300
-        }
+            $m = [regex]::Match(($text -join "`n"), 'bore\.pub:(\d+)')
+            if ($m.Success) { $port = $m.Groups[1].Value; break }
+          }
+          if (-not $port) {
+            Get-Content bore.out, bore.err -ErrorAction SilentlyContinue | Select-Object -Last 40
+            throw "bore did not report a public port."
+          }
+          "RDP_HOST=bore.pub" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_PORT=$port" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Start tailscale tunnel
+        if: env.TUNNEL == 'tailscale'
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" -OutFile ts-setup.exe
+          Start-Process -FilePath ".\ts-setup.exe" -ArgumentList "/quiet" -Wait
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+          & $ts up --authkey $env:TS_AUTHKEY --hostname "gh-rdp-$env:GITHUB_RUN_ID" --unattended --accept-routes
+          $ip = (& $ts ip -4 | Select-Object -First 1).Trim()
+          if (-not $ip) { throw "tailscale did not report an IPv4 address." }
+          "RDP_HOST=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_PORT=3389" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Connection details
+        shell: pwsh
+        run: |
+          $line = "mstsc /v:${env:RDP_HOST}:${env:RDP_PORT}"
+          Write-Host "Host:     $env:RDP_HOST"
+          Write-Host "Port:     $env:RDP_PORT"
+          Write-Host "Username: runneradmin"
+          Write-Host "Connect:  $line"
+          @(
+            "### RDP is ready",
+            "",
+            "| Field | Value |",
+            "| --- | --- |",
+            "| Host | ``$env:RDP_HOST`` |",
+            "| Port | ``$env:RDP_PORT`` |",
+            "| Username | ``runneradmin`` |",
+            "| Password | the ``RDP_PASSWORD`` secret |",
+            "| Tunnel | $env:TUNNEL |",
+            "",
+            "``$line``",
+            "",
+            "This repository is public, so this page and the job log are public too. Cancel the run to close the tunnel."
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Keep alive
+        shell: pwsh
+        run: |
+          $deadline = (Get-Date).AddMinutes([int]$env:KEEP_MINUTES)
+          while ((Get-Date) -lt $deadline) {
+            $left = [int]($deadline - (Get-Date)).TotalMinutes
+            Write-Host "RDP alive, about $left min left (cancel the run to stop)."
+            Start-Sleep -Seconds 60
+          }
