@@ -9,7 +9,8 @@ tunnel, and prints the host, port and username on the run's Summary page.
 1. Actions → **Windows RDP** → *Run workflow*.
 2. Pick the tunnel: `bore` (free, no account or card) or `tailscale` (stable private IP).
 3. When the **Connection details** step turns green, copy the `mstsc /v:...` line
-   from the run summary and connect with user `runneradmin`.
+   from the run summary, or from the **RDP sessions** issue, which the workflow
+   updates while the run is still going.
 
 Windows: `mstsc /v:bore.pub:12345` → username `runneradmin`, password = the
 `RDP_PASSWORD` secret.
